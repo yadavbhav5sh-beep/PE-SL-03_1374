@@ -1,0 +1,9 @@
+# Task 6: the Sarathi Delivery Performance AI/BI dashboard. The dashboard
+# definition lives next to this file as 'Sarathi Delivery Performance.lvdash.json'
+# and runs on the workspace default SQL warehouse.
+resources:
+  dashboards:
+    sarathi_delivery_performance:
+      display_name: 'Sarathi Delivery Performance'
+      file_path: 'Sarathi Delivery Performance.lvdash.json'
+      warehouse_id: c706498eb9e1314b   # Serverless Starter Warehouse

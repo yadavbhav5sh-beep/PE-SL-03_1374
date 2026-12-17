@@ -1,0 +1,14 @@
+# Declarative Automation Bundle — Sarathi Logistics practice paper PE-SL-03
+# Task 5: the job defined in resources/pesl03_pipeline.job.yml runs the whole
+# pipeline for one event delivery (ingestion -> trusted layer -> driver history
+# -> business model), with a 2% event-quality gate and an append-only audit table.
+bundle:
+  name: pesl03_pipeline
+
+include:
+  - resources/*.yml
+
+targets:
+  dev:
+    default: true
+    mode: development  # job name gets a [dev <user>] suffix and never touches shared resources

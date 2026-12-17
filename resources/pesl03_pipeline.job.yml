@@ -1,0 +1,159 @@
+# PE-SL-03 pipeline (Task 5): ingestion -> trusted layer -> driver history -> business model
+# as dependent tasks. The job takes catalog, reference_date and delivery_number as
+# parameters. A quality gate stops the run when unreadable+rejected events exceed 2%
+# of the delivery's events. Every run appends delivery number, row counts and the
+# check result to <catalog>.ops.pipeline_audit. Tasks have retries and time limits.
+resources:
+  jobs:
+    pesl03_pipeline:
+      name: PE-SL-03 pipeline
+      description: >
+        Runs the Sarathi Logistics pipeline for one event delivery: bronze ingestion
+        (structured CSV batch loads, COPY INTO change files, Auto Loader events), the
+        trusted (silver) layer, the driver history dimension (Task 3), and the gold
+        business model (Task 4). Stops when the event quality gate fails.
+
+      parameters:
+        - name: catalog
+          default: SarathLog
+        - name: reference_date
+          default: "2026-11-30"   # business reference date: 30 Nov 2026, 23:59 IST cutoff
+        - name: delivery_number
+          default: "1"
+
+      max_concurrent_runs: 1  # deliveries are processed in order, never in parallel
+
+      # serverless environment for the Python (spark_python) tasks — no cluster to manage
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "2"   # no extra dependencies: the silver cleaners use only PySpark
+
+      tasks:
+        # ---------- 1. bronze ingestion (stages exactly one event delivery) ----------
+        - task_key: ingestion
+          notebook_task:
+            notebook_path: ../Bronze/1_ingestion.ipynb
+            base_parameters:
+              catalog: "{{job.parameters.catalog}}"
+              delivery_number: "{{job.parameters.delivery_number}}"
+          timeout_seconds: 1800
+          max_retries: 2   # Auto Loader may need one restart to evolve the schema on a new delivery
+
+        # ---------- 2. trusted layer (silver) — independent cleaners first ----------
+        - task_key: silver_customers
+          environment_key: default
+          depends_on:
+            - task_key: ingestion
+          spark_python_task:
+            python_file: ../Silver/2_customer_cleaing.py
+          timeout_seconds: 1800
+          max_retries: 1
+
+        - task_key: silver_hubs
+          environment_key: default
+          depends_on:
+            - task_key: ingestion
+          spark_python_task:
+            python_file: ../Silver/2_Hub_cleaing.py
+          timeout_seconds: 1800
+          max_retries: 1
+
+        - task_key: silver_vehicles
+          environment_key: default
+          depends_on:
+            - task_key: ingestion
+          spark_python_task:
+            python_file: ../Silver/2_vechicle_cleaning.py
+          timeout_seconds: 1800
+          max_retries: 1
+
+        - task_key: silver_rate_cards
+          environment_key: default
+          depends_on:
+            - task_key: ingestion
+          spark_python_task:
+            python_file: ../Silver/2_rate_card_cleaning.py
+          timeout_seconds: 1800
+          max_retries: 1
+
+        - task_key: silver_drivers
+          environment_key: default
+          depends_on:
+            - task_key: ingestion
+            - task_key: silver_vehicles   # driver cleaning checks vehicle references
+          spark_python_task:
+            python_file: ../Silver/2_driver_cleaing.py
+          timeout_seconds: 1800
+          max_retries: 1
+
+        - task_key: silver_shipments
+          environment_key: default
+          depends_on:
+            - task_key: ingestion
+            - task_key: silver_customers  # shipment cleaning checks customer + hub references
+            - task_key: silver_hubs
+          spark_python_task:
+            python_file: ../Silver/2_shipments_clean.py
+          timeout_seconds: 1800
+          max_retries: 1
+
+        - task_key: silver_invoices
+          environment_key: default
+          depends_on:
+            - task_key: silver_shipments  # invoice cleaning checks shipment + customer references
+            - task_key: silver_customers
+          spark_python_task:
+            python_file: ../Silver/2_Invoice_cleaning.py
+          timeout_seconds: 1800
+          max_retries: 1
+
+        - task_key: silver_shipment_events
+          environment_key: default
+          depends_on:
+            - task_key: silver_shipments  # event cleaning checks shipment references
+          spark_python_task:
+            python_file: ../Silver/2_shipment_event_cleaing.py
+          timeout_seconds: 1800
+          max_retries: 1
+
+        # ---------- 3. quality gate + audit (stops the run when events are too bad) ----------
+        - task_key: quality_check_audit
+          depends_on:
+            - task_key: silver_shipment_events
+            - task_key: silver_invoices
+          notebook_task:
+            notebook_path: ../Ops/5_quality_check_and_audit.ipynb
+            base_parameters:
+              catalog: "{{job.parameters.catalog}}"
+              delivery_number: "{{job.parameters.delivery_number}}"
+              reference_date: "{{job.parameters.reference_date}}"
+              run_id: "{{run_id}}"
+          timeout_seconds: 900
+          max_retries: 0   # no retry: a failed check must stop the run, and the audit row must stay unique
+
+        # ---------- 4. driver history (Task 3) — runs only when the delivery passed the gate ----------
+        - task_key: driver_history
+          environment_key: default
+          depends_on:
+            - task_key: silver_drivers
+            - task_key: quality_check_audit
+          spark_python_task:
+            python_file: ../Silver/3_Driver_history.py
+          timeout_seconds: 1800
+          max_retries: 1
+
+        # ---------- 5. business model (Task 4) — the gold star schema ----------
+        - task_key: business_model
+          depends_on:
+            - task_key: driver_history
+            - task_key: quality_check_audit
+            - task_key: silver_invoices
+            - task_key: silver_shipment_events
+          notebook_task:
+            notebook_path: "../Gold/4_Freight, delivery performance and billing.ipynb"
+            base_parameters:
+              catalog: "{{job.parameters.catalog}}"
+              reference_date: "{{job.parameters.reference_date}}"
+          timeout_seconds: 2400
+          max_retries: 1
